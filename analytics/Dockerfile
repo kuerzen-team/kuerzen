@@ -1,5 +1,5 @@
 # Stage 1: Download dependencies
-FROM golang:1.24-bookworm AS deps
+FROM golang:1-bookworm AS deps
 
 WORKDIR /app
 
@@ -18,7 +18,7 @@ COPY redirector/go.mod redirector/go.sum ./redirector/
 RUN go mod download
 
 # Stage 2: Build the application
-FROM golang:1.24-bookworm AS builder
+FROM golang:1-bookworm AS builder
 
 WORKDIR /app
 
