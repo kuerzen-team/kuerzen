@@ -1,5 +1,4 @@
 #!/bin/bash
-
 # Kuerzen Test Runner
 # Runs tests for all modules in the workspace
 
@@ -11,7 +10,6 @@ modules=(
     "analytics"
     "middleware"
     "redirector"
-    "retries"
     "shortener"
     "store"
 )
@@ -23,7 +21,7 @@ for module in "${modules[@]}"; do
     echo ""
     echo "📦 Testing module: $module"
     echo "-----------------------------------"
-
+    
     if go test "./$module/..." -v; then
         echo "✅ $module: PASSED"
     else
@@ -35,6 +33,7 @@ done
 
 echo ""
 echo "=================================================="
+
 if [ "$success" = true ]; then
     echo "🎉 All tests passed!"
 else

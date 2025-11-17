@@ -7,7 +7,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/mactavishz/kuerzen/retries"
+	"github.com/avast/retry-go/v4"
 
 	"github.com/go-playground/validator/v10"
 	"github.com/gofiber/fiber/v2"
@@ -18,7 +18,13 @@ import (
 	"go.uber.org/zap"
 )
 
-const SHORT_URL_LENGTH = 8
+const (
+	maxElapsedTime       = 30 * time.Second
+	initialSleepInterval = 50 * time.Millisecond
+	maxSleepInterval     = 5 * time.Second
+	maxRetries           = 10
+	SHORT_URL_LENGTH     = 8
+)
 
 type ShortenURLRequest struct {
 	URL string `json:"url" validate:"required,http_url,max=1024"`
@@ -51,37 +57,46 @@ func (h *ShortenHandler) HandleShortenURL(c *fiber.Ctx) error {
 		Success:     false,
 		Timestamp:   time.Now(),
 	}
+
 	err := c.BodyParser(req)
 	if err != nil {
 		h.logger.Infow("invalid request payload", "payload", string(c.Body()))
-		err = retries.Retry(h.client.SendURLCreationEvent(context.TODO(), evt)).Err
-		if err != nil {
-			h.logger.Errorf("failed to send event: %v\n", err)
-		}
+		h.sendEvent(evt)
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"msg": "invalid request payload",
 		})
 	}
+
 	evt.URL = req.URL
 	validate := validator.New(validator.WithRequiredStructEnabled())
 	err = validate.Struct(req)
 	if err != nil {
 		h.logger.Infow("invalid url", "url", req.URL)
-		err = retries.Retry(h.client.SendURLCreationEvent(context.TODO(), evt)).Err
-		if err != nil {
-			h.logger.Errorf("failed to send event: %v\n", err)
-		}
+		h.sendEvent(evt)
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"msg": "invalid url",
 		})
 	}
+
 	shortURL := lib.ToShortURL(req.URL, SHORT_URL_LENGTH)
-	err = retries.Retry(h.urlStore.CreateShortURL(shortURL, req.URL, c.Context())).Err
+
+	// Create short URL with retry
+	err = retry.Do(
+		func() error {
+			return h.urlStore.CreateShortURL(shortURL, req.URL, c.Context())
+		},
+		retry.Attempts(maxRetries),
+		retry.Delay(initialSleepInterval),
+		retry.MaxDelay(maxSleepInterval),
+		retry.Context(c.Context()), // Respect the handler timeout
+		retry.RetryIf(func(err error) bool {
+			// Don't retry on permanent errors
+			return !errors.Is(err, store.ErrDuplicateLongURL)
+		}),
+	)
+
 	if err != nil {
-		evtErr := retries.Retry(h.client.SendURLCreationEvent(context.TODO(), evt)).Err
-		if evtErr != nil {
-			h.logger.Errorf("failed to send event: %v\n", evtErr)
-		}
+		h.sendEvent(evt)
 		if errors.Is(err, store.ErrDuplicateLongURL) {
 			h.logger.Infow("long URL already exists", "url", req.URL)
 			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
@@ -94,14 +109,31 @@ func (h *ShortenHandler) HandleShortenURL(c *fiber.Ctx) error {
 			})
 		}
 	}
+
 	evt.Success = true
-	err = retries.Retry(h.client.SendURLCreationEvent(context.TODO(), evt)).Err
-	if err != nil {
-		h.logger.Errorf("failed to send event: %v\n", err)
-	}
+	h.sendEvent(evt)
 	h.logger.Infow("short URL created", "shortURL", shortURL, "longURL", req.URL)
 	return c.JSON(ShortenURLResponse{
 		URL:     fmt.Sprintf("%s/%s", os.Getenv("KUERZEN_HOST"), shortURL),
 		ShortID: shortURL,
 	})
+}
+
+func (h *ShortenHandler) sendEvent(evt *astore.URLCreationEvent) {
+	// Use a background context with timeout for non-critical analytics
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	
+	err := retry.Do(
+		func() error {
+			return h.client.SendURLCreationEvent(ctx, evt)
+		},
+		retry.Attempts(3), // Fewer attempts for non-critical operation
+		retry.Delay(initialSleepInterval),
+		retry.MaxDelay(200*time.Millisecond), // Cap delays to keep it fast
+		retry.Context(ctx),
+	)
+	if err != nil {
+		h.logger.Errorf("failed to send event: %v\n", err)
+	}
 }
