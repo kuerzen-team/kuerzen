@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/mactavishz/kuerzen/retries"
+	"github.com/avast/retry-go/v4"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/mactavishz/kuerzen/analytics/grpc"
@@ -13,6 +13,13 @@ import (
 	astore "github.com/mactavishz/kuerzen/store/analytics"
 	store "github.com/mactavishz/kuerzen/store/url"
 	"go.uber.org/zap"
+)
+
+const (
+	maxElapsedTime       = 30 * time.Second
+	initialSleepInterval = 50 * time.Millisecond
+	maxSleepInterval     = 5 * time.Second
+	maxRetries           = 10
 )
 
 type RedirectHandler struct {
@@ -36,6 +43,7 @@ func NewRedirectHandler(urlStore store.URLStore, client *grpc.AnalyticsGRPCClien
 func (h *RedirectHandler) HandleRedirect(c *fiber.Ctx) error {
 	shortURL := c.Params("shortURL")
 	var longURL string
+	var err error
 	var found bool
 	evt := &astore.URLRedirectEvent{
 		ServiceName: "redirector",
@@ -61,27 +69,35 @@ func (h *RedirectHandler) HandleRedirect(c *fiber.Ctx) error {
 	}
 	h.logger.Infof("Cache Miss: External Cache for shortURL: %s", shortURL)
 
-	rfo := retries.Retry(h.urlStore.GetLongURL(shortURL, c.Context()))
-	longURL, ok := rfo.Rest[0].(string)
-	if !ok {
-		h.logger.Errorf("Failed to cast longURL from rfo.Rest[0] to string. Received type: %T", rfo.Rest[0])
-		return errors.New("invalid type for long URL in retry result")
-	}
-	err := rfo.Err
-	if err != nil {
-		if errors.Is(err, store.ErrShortURLNotFound) {
-			h.logger.Infow("short URL not found", "shortURL", shortURL)
-			err = retries.Retry(h.client.SendURLRedirectEvent(context.TODO(), evt)).Err
-			if err != nil {
-				h.logger.Errorf("failed to send event: %v\n", err)
+	// Get long URL from database with retry
+	err = retry.Do(
+		func() error {
+			var getErr error
+			longURL, getErr = h.urlStore.GetLongURL(shortURL, context.TODO())
+
+			if getErr != nil {
+				if errors.Is(getErr, store.ErrShortURLNotFound) {
+					return retry.Unrecoverable(getErr)
+				}
+				return getErr
 			}
-			return c.Status(fiber.StatusNotFound).SendString("Not Found")
-		}
-		err = retries.Retry(h.client.SendURLRedirectEvent(context.TODO(), evt)).Err
-		if err != nil {
-			h.logger.Errorf("failed to send event: %v\n", err)
-		}
+
+			return nil
+		},
+		retry.Attempts(maxRetries),
+		retry.Delay(initialSleepInterval),
+		retry.MaxDelay(maxSleepInterval),
+		retry.DelayType(retry.BackOffDelay),
+	)
+
+	if errors.Is(err, store.ErrShortURLNotFound) {
+		h.logger.Infow("short URL not found", "shortURL", shortURL)
+		h.sendEvent(evt)
+		return c.Status(fiber.StatusNotFound).SendString("Not Found")
+	}
+	if err != nil {
 		h.logger.Errorf("failed to get long URL: %v\n", err)
+		h.sendEvent(evt)
 		return c.Status(fiber.StatusInternalServerError).SendString("Internal Server Error")
 	}
 
@@ -93,11 +109,21 @@ func (h *RedirectHandler) HandleRedirect(c *fiber.Ctx) error {
 
 func (h *RedirectHandler) performRedirect(c *fiber.Ctx, urlRE *astore.URLRedirectEvent, shortURL string, longURL string) error {
 	urlRE.Success = true
-	err := retries.Retry(h.client.SendURLRedirectEvent(context.TODO(), urlRE)).Err
-	if err != nil {
-		h.logger.Errorf("failed to send event for %s: %v\n", shortURL, err)
-	}
-	// use 307 to prevent browsers from caching the redirect
+	urlRE.LongURL = longURL
+	h.sendEvent(urlRE)
 	h.logger.Infow("request redirected", "shortURL", shortURL, "longURL", longURL)
 	return c.Redirect(longURL, fiber.StatusTemporaryRedirect)
+}
+
+func (h *RedirectHandler) sendEvent(evt *astore.URLRedirectEvent) {
+	err := retry.Do(
+		func() error {
+			return h.client.SendURLRedirectEvent(context.TODO(), evt)
+		},
+		retry.Attempts(maxRetries),
+		retry.Delay(initialSleepInterval),
+	)
+	if err != nil {
+		h.logger.Errorf("failed to send event: %v\n", err)
+	}
 }

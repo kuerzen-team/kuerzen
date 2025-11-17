@@ -2,10 +2,10 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	pb "github.com/mactavishz/kuerzen/analytics/pb"
-	"github.com/mactavishz/kuerzen/retries"
 	store "github.com/mactavishz/kuerzen/store/analytics"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -15,6 +15,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 )
+
+var ErrTransient = errors.New("transient error, retry")
 
 type AnalyticsGRPCClient struct {
 	conn   *grpc.ClientConn
@@ -47,7 +49,7 @@ func NewAnalyticsGRPCClient(addr string, logger *zap.SugaredLogger) (*AnalyticsG
 	}, nil
 }
 
-func (ac *AnalyticsGRPCClient) SendURLCreationEvent(ctx context.Context, event *store.URLCreationEvent) func() retries.RetryableFuncObject {
+func (ac *AnalyticsGRPCClient) SendURLCreationEvent(ctx context.Context, event *store.URLCreationEvent) error {
 	req := &pb.CreateShortURLEventRequest{
 		ServiceName: event.ServiceName,
 		Url:         event.URL,
@@ -55,43 +57,41 @@ func (ac *AnalyticsGRPCClient) SendURLCreationEvent(ctx context.Context, event *
 		Success:     event.Success,
 		Timestamp:   event.Timestamp.UnixMicro(),
 	}
-	return func() retries.RetryableFuncObject {
-		var rfo retries.RetryableFuncObject
-		rfo.Ctx = ctx
-		rfo.Logger = ac.logger
-		select {
-		case <-ctx.Done():
-			ac.logger.Infof("SendURLCreationEvent operation cancelled: %v", ctx.Err())
-			rfo.Err = ctx.Err()
-			return rfo
-		default:
-		}
-		grpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_, err := ac.client.CreateShortURLEvent(grpcCtx, req)
-		defer cancel()
-		if err != nil {
-			st, ok := status.FromError(err)
-			if ok {
-				if st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded || st.Code() == codes.Internal || st.Code() == codes.ResourceExhausted {
-					ac.logger.Infof("Attempt to send URL creation event failed (%s), retrying: %v", st.Code().String(), err)
-					rfo.Err = retries.ErrTransient
-					return rfo
-				}
-				ac.logger.Errorf("Failed to send URL creation event (non-retryable gRPC error %s): %v", st.Code().String(), err)
-				rfo.Err = err
-				return rfo
-			}
-			ac.logger.Infof("Attempt to send URL creation event failed (non-gRPC error), retrying: %v", err)
-			rfo.Err = retries.ErrTransient
-			return rfo
-		}
-		ac.logger.Infof("Successfully sent URL creation event to Analytics Service.")
-		rfo.Err = nil
-		return rfo
+
+	select {
+	case <-ctx.Done():
+		ac.logger.Infof("SendURLCreationEvent operation cancelled: %v", ctx.Err())
+		return ctx.Err()
+	default:
 	}
+
+	grpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	_, err := ac.client.CreateShortURLEvent(grpcCtx, req)
+	if err != nil {
+		st, ok := status.FromError(err)
+		if ok {
+			// Retryable gRPC errors
+			if st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded || 
+			   st.Code() == codes.Internal || st.Code() == codes.ResourceExhausted {
+				ac.logger.Infof("Attempt to send URL creation event failed (%s), retrying: %v", st.Code().String(), err)
+				return ErrTransient
+			}
+			// Non-retryable gRPC errors
+			ac.logger.Errorf("Failed to send URL creation event (non-retryable gRPC error %s): %v", st.Code().String(), err)
+			return err
+		}
+		// Non-gRPC errors are considered retryable
+		ac.logger.Infof("Attempt to send URL creation event failed (non-gRPC error), retrying: %v", err)
+		return ErrTransient
+	}
+
+	ac.logger.Infof("Successfully sent URL creation event to Analytics Service.")
+	return nil
 }
 
-func (ac *AnalyticsGRPCClient) SendURLRedirectEvent(ctx context.Context, event *store.URLRedirectEvent) func() retries.RetryableFuncObject {
+func (ac *AnalyticsGRPCClient) SendURLRedirectEvent(ctx context.Context, event *store.URLRedirectEvent) error {
 	req := &pb.RedirectShortURLEventRequest{
 		ServiceName: event.ServiceName,
 		ShortUrl:    event.ShortURL,
@@ -100,40 +100,38 @@ func (ac *AnalyticsGRPCClient) SendURLRedirectEvent(ctx context.Context, event *
 		Success:     event.Success,
 		Timestamp:   event.Timestamp.UnixMicro(),
 	}
-	return func() retries.RetryableFuncObject {
-		var rfo retries.RetryableFuncObject
-		rfo.Ctx = ctx
-		rfo.Logger = ac.logger
-		select {
-		case <-ctx.Done():
-			ac.logger.Infof("SendURLRedirectEvent operation cancelled: %v", ctx.Err())
-			rfo.Err = ctx.Err()
-			return rfo
-		default:
-		}
-		grpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_, err := ac.client.RedirectShortURLEvent(grpcCtx, req)
-		defer cancel()
-		if err != nil {
-			st, ok := status.FromError(err)
-			if ok {
-				if st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded || st.Code() == codes.Internal || st.Code() == codes.ResourceExhausted {
-					ac.logger.Infof("Attempt to send URL redirect event failed (%s), retrying: %v", st.Code().String(), err)
-					rfo.Err = retries.ErrTransient
-					return rfo
-				}
-				ac.logger.Errorf("Failed to send URL redirect event (non-retryable gRPC error %s): %v", st.Code().String(), err)
-				rfo.Err = err
-				return rfo
-			}
-			ac.logger.Infof("Attempt to send URL redirect event failed (non-gRPC error), retrying: %v", err)
-			rfo.Err = retries.ErrTransient
-			return rfo
-		}
-		ac.logger.Infof("Successfully sent URL redirect event to Analytics Service.")
-		rfo.Err = nil
-		return rfo
+
+	select {
+	case <-ctx.Done():
+		ac.logger.Infof("SendURLRedirectEvent operation cancelled: %v", ctx.Err())
+		return ctx.Err()
+	default:
 	}
+
+	grpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	_, err := ac.client.RedirectShortURLEvent(grpcCtx, req)
+	if err != nil {
+		st, ok := status.FromError(err)
+		if ok {
+			// Retryable gRPC errors
+			if st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded || 
+			   st.Code() == codes.Internal || st.Code() == codes.ResourceExhausted {
+				ac.logger.Infof("Attempt to send URL redirect event failed (%s), retrying: %v", st.Code().String(), err)
+				return ErrTransient
+			}
+			// Non-retryable gRPC errors
+			ac.logger.Errorf("Failed to send URL redirect event (non-retryable gRPC error %s): %v", st.Code().String(), err)
+			return err
+		}
+		// Non-gRPC errors are considered retryable
+		ac.logger.Infof("Attempt to send URL redirect event failed (non-gRPC error), retrying: %v", err)
+		return ErrTransient
+	}
+
+	ac.logger.Infof("Successfully sent URL redirect event to Analytics Service.")
+	return nil
 }
 
 func (ac *AnalyticsGRPCClient) Close() error {
